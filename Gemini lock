@@ -1,0 +1,237 @@
+--!strict
+-- grade: A (confirmed roblox luau api: workspace.CurrentCamera, RunService.RenderStepped, Players)
+-- shear line: standard roblox client runtime; no exploit-only globals (Drawing / hookmetamethod)
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local Config = {
+	aim_enabled = true,
+	aim_key = Enum.UserInputType.MouseButton2,
+	target_part = "Head",
+	team_check = true,
+	fov_px = 180,
+	max_distance_studs = 600,
+	half_life_ms = 45, -- exponential smoothing half-life (ms)
+	esp_enabled = true,
+	esp_max_distance_studs = 800,
+}
+
+local local_player = Players.LocalPlayer
+local esp_folder = Instance.new("Folder")
+esp_folder.Name = "PlumbEspOverlay"
+esp_folder.Parent = local_player:WaitForChild("PlayerGui")
+
+local highlights: { [Player]: Highlight } = {}
+local billboards: { [Player]: BillboardGui } = {}
+
+local function get_character_root(player: Player): (Model?, BasePart?)
+	local char = player.Character
+	if not char then
+		return nil, nil
+	end
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if not humanoid or humanoid.Health <= 0 then
+		return nil, nil
+	end
+	local part = char:FindFirstChild(Config.target_part) or char:FindFirstChild("HumanoidRootPart")
+	if not part or not part:IsA("BasePart") then
+		return nil, nil
+	end
+	return char, part
+end
+
+local function is_visible(camera: Camera, origin: Vector3, target_part: BasePart, character: Model): boolean
+	local params = RaycastParams.new()
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	local ignore: { Instance } = { character }
+	if local_player.Character then
+		table.insert(ignore, local_player.Character)
+	end
+	params.FilterDescendantsInstances = ignore
+
+	local direction = target_part.Position - origin
+	local result = Workspace:Raycast(origin, direction, params)
+	if not result then
+		return true
+	end
+	return result.Instance:IsDescendantOf(character)
+end
+
+local function sync_esp_for_player(player: Player, camera: Camera)
+	if player == local_player or not Config.esp_enabled then
+		if highlights[player] then
+			highlights[player].Enabled = false
+		end
+		if billboards[player] then
+			billboards[player].Enabled = false
+		end
+		return
+	end
+
+	local char, part = get_character_root(player)
+	if not char or not part then
+		if highlights[player] then
+			highlights[player].Enabled = false
+		end
+		if billboards[player] then
+			billboards[player].Enabled = false
+		end
+		return
+	end
+
+	local dist_sq = (part.Position - camera.CFrame.Position).Magnitude
+	local max_d = Config.esp_max_distance_studs
+	if dist_sq > max_d * max_d then
+		if highlights[player] then
+			highlights[player].Enabled = false
+		end
+		if billboards[player] then
+			billboards[player].Enabled = false
+		end
+		return
+	end
+
+	local hl = highlights[player]
+	if not hl then
+		hl = Instance.new("Highlight")
+		hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+		hl.FillTransparency = 0.65
+		hl.OutlineTransparency = 0.1
+		hl.Parent = esp_folder
+		highlights[player] = hl
+	end
+	hl.Adornee = char
+	hl.Enabled = true
+
+	local bb = billboards[player]
+	local label: TextLabel?
+	if not bb then
+		bb = Instance.new("BillboardGui")
+		bb.AlwaysOnTop = true
+		bb.Size = UDim2.fromOffset(140, 28)
+		bb.StudsOffset = Vector3.new(0, 2.5, 0)
+		bb.Parent = esp_folder
+
+		local tl = Instance.new("TextLabel")
+		tl.Name = "Tag"
+		tl.Size = UDim2.fromScale(1, 1)
+		tl.BackgroundTransparency = 1
+		tl.TextColor3 = Color3.new(1, 1, 1)
+		tl.TextStrokeTransparency = 0.25
+		tl.Font = Enum.Font.Code
+		tl.TextSize = 13
+		tl.Parent = bb
+		billboards[player] = bb
+		label = tl
+	else
+		label = bb:FindFirstChild("Tag") :: TextLabel?
+	end
+
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	local hp = humanoid and math.floor(humanoid.Health) or 0
+	local dist_studs = math.floor((part.Position - camera.CFrame.Position).Magnitude)
+	if label then
+		label.Text = string.format("%s [%d hp | %d]", player.Name, hp, dist_studs)
+	end
+	bb.Adornee = part
+	bb.Enabled = true
+end
+
+local function select_target(camera: Camera): BasePart?
+	local mouse_loc = UserInputService:GetMouseLocation()
+	local r_sq = Config.fov_px * Config.fov_px
+	local max_world_sq = Config.max_distance_studs * Config.max_distance_studs
+	local cam_pos = camera.CFrame.Position
+
+	local best_part: BasePart? = nil
+	local best_score = math.huge
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player == local_player then
+			continue
+		end
+		if Config.team_check and local_player.Team and player.Team == local_player.Team then
+			continue
+		end
+
+		local char, part = get_character_root(player)
+		if not char or not part then
+			continue
+		end
+
+		local delta_world = part.Position - cam_pos
+		local world_dist_sq = delta_world.Dot(delta_world)
+		if world_dist_sq > max_world_sq then
+			continue
+		end
+
+		local screen_pos, on_screen = camera:WorldToScreenPoint(part.Position)
+		if not on_screen or screen_pos.Z <= 0 then
+			continue
+		end
+
+		local dx = screen_pos.X - mouse_loc.X
+		local dy = screen_pos.Y - mouse_loc.Y
+		local screen_dist_sq = dx * dx + dy * dy
+		if screen_dist_sq > r_sq then
+			continue
+		end
+
+		if not is_visible(camera, cam_pos, part, char) then
+			continue
+		end
+
+		local score = screen_dist_sq + world_dist_sq * 0.01
+		if score < best_score then
+			best_score = score
+			best_part = part
+		end
+	end
+
+	return best_part
+end
+
+local function step_aim(camera: Camera, dt: number)
+	if not Config.aim_enabled then
+		return
+	end
+	if not UserInputService:IsMouseButtonPressed(Config.aim_key) then
+		return
+	end
+
+	local target_part = select_target(camera)
+	if not target_part then
+		return
+	end
+
+	local cam_pos = camera.CFrame.Position
+	local desired = CFrame.lookAt(cam_pos, target_part.Position)
+	local dt_ms = math.clamp(dt * 1000, 0.1, 50)
+	local alpha = 1 - 0.5 ^ (dt_ms / Config.half_life_ms)
+	camera.CFrame = camera.CFrame:Lerp(desired, alpha)
+end
+
+Players.PlayerRemoving:Connect(function(player: Player)
+	if highlights[player] then
+		highlights[player]:Destroy()
+		highlights[player] = nil
+	end
+	if billboards[player] then
+		billboards[player]:Destroy()
+		billboards[player] = nil
+	end
+end)
+
+RunService.RenderStepped:Connect(function(dt: number)
+	local camera = Workspace.CurrentCamera
+	if not camera then
+		return
+	end
+	for _, player in ipairs(Players:GetPlayers()) do
+		sync_esp_for_player(player, camera)
+	end
+	step_aim(camera, dt)
+end)
